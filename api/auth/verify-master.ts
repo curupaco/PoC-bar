@@ -1,5 +1,28 @@
-import crypto from 'crypto';
-import { rateLimit } from '../rateLimiter';
+import crypto from 'node:crypto';
+
+const rateLimitStore = new Map<string, { count: number; resetTime: number }>();
+
+function rateLimit(
+  ip: string,
+  limit: number = 5,
+  windowMs: number = 60 * 1000
+): { isLimited: boolean; remaining: number; reset: number } {
+  const now = Date.now();
+  const record = rateLimitStore.get(ip);
+
+  if (!record || now > record.resetTime) {
+    const newRecord = { count: 1, resetTime: now + windowMs };
+    rateLimitStore.set(ip, newRecord);
+    return { isLimited: false, remaining: limit - 1, reset: newRecord.resetTime };
+  }
+
+  record.count += 1;
+  return {
+    isLimited: record.count > limit,
+    remaining: Math.max(0, limit - record.count),
+    reset: record.resetTime,
+  };
+}
 
 export default async function handler(req: any, res: any) {
   res.setHeader('Access-Control-Allow-Credentials', 'true');
