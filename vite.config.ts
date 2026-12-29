@@ -6,8 +6,9 @@ export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, '.', '');
   const firebaseApiKey = env.VITE_FIREBASE_API_KEY || env.FIREBASE_API_KEY || '';
   const firebaseDbUrl = env.VITE_FIREBASE_DATABASE_URL || env.FIREBASE_URL || '';
-  const firebaseEmail = env.VITE_FIREBASE_EMAIL || env.FIREBASE_EMAIL || '';
-  const firebasePassword = env.VITE_FIREBASE_PASSWORD || env.FIREBASE_PASSWORD || '';
+  const isProd = mode === 'production';
+  const firebaseEmail = isProd ? '' : (env.VITE_FIREBASE_EMAIL || env.FIREBASE_EMAIL || '');
+  const firebasePassword = isProd ? '' : (env.VITE_FIREBASE_PASSWORD || env.FIREBASE_PASSWORD || '');
 
   return {
     server: {

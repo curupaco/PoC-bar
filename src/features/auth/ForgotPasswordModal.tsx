@@ -6,7 +6,7 @@ import { Input } from '../../shared/ui/Input';
 interface ForgotPasswordModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onResetAdminPassword: (firebasePass: string) => Promise<boolean>;
+  onResetAdminPassword: (masterKey: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
@@ -30,12 +30,12 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
 
     setStatus('loading');
     try {
-      const success = await onResetAdminPassword(masterKey);
-      if (success) {
+      const result = await onResetAdminPassword(masterKey);
+      if (result.ok) {
         setStatus('success');
       } else {
         setStatus('error');
-        setErrorMessage('Chave master incorreta ou erro de conexão.');
+        setErrorMessage(result.error || 'Chave master incorreta ou erro de conexão.');
       }
     } catch (err) {
       setStatus('error');
@@ -106,12 +106,12 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
           {selectedUser === 'admin' ? (
             <div className="space-y-4">
               <Input
-                label="Chave Master do Projeto"
+                label="Senha Master de Recuperação"
                 type="password"
                 value={masterKey}
                 onChange={e => { setMasterKey(e.target.value); setStatus('idle'); }}
-                placeholder="Insira a VITE_FIREBASE_API_KEY..."
-                helperText="Dica: É a chave VITE_FIREBASE_API_KEY do seu projeto."
+                placeholder="Insira a senha master (FIREBASE_PASSWORD / ADMIN_MASTER_KEY)..."
+                helperText="Dica: É a variável FIREBASE_PASSWORD ou ADMIN_MASTER_KEY configurada na Vercel."
                 error={status === 'error' ? errorMessage : undefined}
               />
 

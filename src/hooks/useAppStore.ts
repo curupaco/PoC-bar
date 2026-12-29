@@ -5,6 +5,7 @@ import { SyncQueue } from '../utils/syncQueue';
 import { idb } from '../utils/idb';
 import { safeLocalStorage } from '../utils/storage';
 import { ALL_PERMISSIONS } from '../constants/permissions';
+import { usersArrayToMap, normalizeUsersMap } from '../services/firebaseService';
 import { mockProducts, mockCategories, mockUnits, mockUsers, mockShifts, mockOpenTabs, mockSubscriptionPlans, mockSubscribers, mockSubscriptionLogs } from '../utils/mockData';
 
 // Helper to programmatically synthesize a crisp, physical service bell ding (🛎️) using Web Audio API
@@ -68,6 +69,8 @@ export const useAppStore = ({ currentUser, currentUserRef, showToast }: AppStore
   }, []);
 
   const [dbStatus, setDbStatus] = useState<'idle' | 'loading' | 'success' | 'error' | 'offline'>(isDemo ? 'success' : 'idle');
+  const [authSyncStatus, setAuthSyncStatus] = useState<'loading' | 'ready' | 'error'>(isDemo ? 'ready' : 'loading');
+  const [authSyncError, setAuthSyncError] = useState<string | null>(null);
   const [serverHealth, setServerHealth] = useState<'ok' | 'error'>('ok');
   const [lastSyncTime, setLastSyncTime] = useState<number | null>(null);
 
@@ -212,10 +215,11 @@ export const useAppStore = ({ currentUser, currentUserRef, showToast }: AppStore
     setOpenTabs(sanitized);
   }, [showToast]);
 
-  const { refresh, registerLocalDeletion, updateLocalTimestamp, pendingSyncCount } = useSync({
+  const { refresh, fetchGlobal, persistGlobalImmediate, registerLocalDeletion, updateLocalTimestamp, pendingSyncCount } = useSync({
     setProducts, setModifierGroups, setCategoryModifiers, setSales,
     setOpenTabs: handleSetOpenTabs,
     setUsers, setShifts, setUnits, setFranchises, setCategories, setAuditLogs, setStockTransactions, setRooms, setConsignedEvents, setRoomHistory, setDbStatus,
+    setAuthSyncStatus, setAuthSyncError,
     setSubscriptionPlans, setSubscribers, setSubscriptionLogs, setBatchProductions, setWasteLogs,
     activeUnitId: validatedActiveUnitId,
     config: syncConfig
@@ -465,57 +469,114 @@ export const useAppStore = ({ currentUser, currentUserRef, showToast }: AppStore
     }
   }, [persist, updateLocalTimestamp, saveLocalCache, addAuditLog, shifts, showToast, currentUserRef]);
 
-  const handleUpdateUsers = useCallback((newUsers: User[], changedItem?: User) => {
+  const handleUpdateUsers = useCallback(async (newUsers: User[], _changedItem?: User): Promise<boolean> => {
     try {
-      setUsers(newUsers);
+      const usersMap = usersArrayToMap(newUsers);
+      const cleanList = Object.values(usersMap);
+      setUsers(cleanList);
       updateLocalTimestamp('users');
-      saveLocalCache('users', newUsers);
-      if (changedItem) persistGlobal('users', changedItem, changedItem.id);
-      else persistGlobal('users', newUsers);
+      await idb.set('btq_global_users', cleanList).catch(() => {});
+      saveLocalCache('users', cleanList).catch(() => {});
+      const result = await persistGlobalImmediate('users', usersMap);
+      if (result.synced) {
+        showToast("Usuário salvo e sincronizado na nuvem!", "success");
+        return true;
+      } else {
+        showToast("Salvo localmente (offline). Será sincronizado ao reconectar.", "info");
+        return false;
+      }
     } catch (e) {
       showToast("Falha ao atualizar usuários", "error");
+      return false;
     }
-  }, [persistGlobal, updateLocalTimestamp, saveLocalCache, showToast]);
+  }, [persistGlobalImmediate, updateLocalTimestamp, saveLocalCache, showToast]);
 
-  const handleResetAdminPassword = useCallback(async (firebasePass: string): Promise<boolean> => {
-    if (isDemo) return false;
-    if (firebasePass !== syncConfig.pass) return false;
-    
+  const handleResetAdminPassword = useCallback(async (masterKey: string): Promise<{ ok: boolean; error?: string }> => {
+    if (isDemo) return { ok: false, error: 'Indisponível no modo demonstração.' };
+    if (!masterKey.trim()) return { ok: false, error: 'Informe a chave master.' };
+
     try {
-      const nextUsers = users.map(u => {
-        if (u.username === 'admin') {
+      let isMasterValid = false;
+      let verifyError = 'Chave master incorreta.';
+
+      try {
+        const res = await fetch('/api/auth/verify-master', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ masterKey })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data?.ok) {
+          isMasterValid = true;
+        } else if (res.status === 404 && import.meta.env.DEV) {
+          isMasterValid = Boolean(syncConfig.pass && masterKey === syncConfig.pass);
+        } else {
+          verifyError = data?.error === 'MASTER_KEY_NOT_CONFIGURED'
+            ? 'Chave master não configurada no servidor (ADMIN_MASTER_KEY / FIREBASE_PASSWORD).'
+            : (data?.error || 'Chave master incorreta.');
+        }
+      } catch {
+        if (import.meta.env.DEV && syncConfig.pass && masterKey === syncConfig.pass) {
+          isMasterValid = true;
+        } else {
+          verifyError = 'Erro de conexão ao validar chave master.';
+        }
+      }
+
+      if (!isMasterValid) {
+        return { ok: false, error: verifyError };
+      }
+
+      const latestUsers = (await fetchGlobal()) || users;
+      const adminPasswordHash = '240be518fabd2724ddb6f04eeb1da5967448d7e831c08c8fa822809f74c720a9'; // admin123
+
+      const nextUsers = latestUsers.map(u => {
+        if (u.username?.trim().toLowerCase() === 'admin') {
           return {
             ...u,
-            password: '240be518fabd2724ddb6f04eeb1da5967448d7e831c08c8fa822809f74c720a9' // admin123
+            username: 'admin',
+            password: adminPasswordHash
           };
         }
         return u;
       });
 
-      const adminExists = users.some(u => u.username === 'admin');
+      const adminExists = nextUsers.some(u => u.username?.trim().toLowerCase() === 'admin');
       if (!adminExists) {
-        const newAdmin: User = {
+        nextUsers.push({
           id: 'user-admin-recovery',
           username: 'admin',
-          password: '240be518fabd2724ddb6f04eeb1da5967448d7e831c08c8fa822809f74c720a9', // admin123
+          password: adminPasswordHash,
           displayName: 'Administrador',
           permissions: ALL_PERMISSIONS,
           allowedUnits: []
-        };
-        nextUsers.push(newAdmin);
+        });
       }
-      
-      setUsers(nextUsers);
+
+      const usersMap = usersArrayToMap(nextUsers);
+      const cleanList = Object.values(usersMap);
+      const result = await persistGlobalImmediate('users', usersMap);
+
+      if (!result.synced) {
+        return {
+          ok: false,
+          error: result.error || 'Falha ao gravar nova senha no Firebase. Verifique a conexão e as variáveis do servidor.'
+        };
+      }
+
+      setUsers(cleanList);
       updateLocalTimestamp('users');
-      saveLocalCache('users', nextUsers);
-      await persistGlobal('users', nextUsers);
-      addAuditLog('USER_RESET_ADMIN', 'Senha do admin redefinida via chave master');
-      return true;
-    } catch (e) {
+      await idb.set('btq_global_users', cleanList).catch(() => {});
+      saveLocalCache('users', cleanList).catch(() => {});
+      if (validatedActiveUnitId && currentUserRef.current) {
+        addAuditLog('USER_RESET_ADMIN', 'Senha do admin redefinida via chave master');
+      }
+      return { ok: true };
+    } catch (e: any) {
       console.error("Falha ao recuperar admin:", e);
-      return false;
+      return { ok: false, error: e?.message || 'Erro inesperado ao redefinir senha.' };
     }
-  }, [isDemo, syncConfig.pass, users, persistGlobal, saveLocalCache, updateLocalTimestamp, addAuditLog]);
+  }, [isDemo, syncConfig.pass, users, fetchGlobal, persistGlobalImmediate, saveLocalCache, updateLocalTimestamp, addAuditLog, validatedActiveUnitId, currentUserRef]);
 
   const handleUpdateUnits = useCallback((newUnits: Unit[]) => {
     try {
@@ -1062,7 +1123,15 @@ export const useAppStore = ({ currentUser, currentUserRef, showToast }: AppStore
     if (data) {
       if (data.products) { setProducts(data.products); updateLocalTimestamp('products'); saveLocalCache('products', data.products); persist('products', data.products); }
       if (data.sales) { setSales(data.sales); updateLocalTimestamp('sales'); saveLocalCache('sales', data.sales); persist('sales', data.sales); }
-      if (data.users) { setUsers(data.users); updateLocalTimestamp('users'); saveLocalCache('users', data.users); persistGlobal('users', data.users); }
+      if (data.users) {
+        const usersMap = usersArrayToMap(normalizeUsersMap(data.users).users);
+        const cleanUsers = Object.values(usersMap);
+        setUsers(cleanUsers);
+        updateLocalTimestamp('users');
+        idb.set('btq_global_users', cleanUsers).catch(() => {});
+        saveLocalCache('users', cleanUsers);
+        persistGlobalImmediate('users', usersMap);
+      }
       if (data.shifts) { setShifts(data.shifts); updateLocalTimestamp('shifts'); saveLocalCache('shifts', data.shifts); persist('shifts', data.shifts); }
       if (data.units) { setUnits(data.units); saveLocalCache('units', data.units); persistGlobal('units', data.units); }
       if (data.rooms) { setRooms(data.rooms); updateLocalTimestamp('rooms'); saveLocalCache('rooms', data.rooms); persist('rooms', data.rooms); }
@@ -1098,7 +1167,7 @@ export const useAppStore = ({ currentUser, currentUserRef, showToast }: AppStore
     subscriptionPlans, setSubscriptionPlans, subscribers, setSubscribers, subscriptionLogs, setSubscriptionLogs,
     batchProductions, setBatchProductions, wasteLogs, setWasteLogs,
     penduraThreshold, setPenduraThreshold, longDurationThreshold, setLongDurationThreshold,
-    dbStatus, setDbStatus, lastSyncTime, pendingSyncCount, validatedActiveUnitId, visibleUnits,
+    dbStatus, setDbStatus, authSyncStatus, authSyncError, lastSyncTime, pendingSyncCount, validatedActiveUnitId, visibleUnits,
     setRawActiveUnitId, syncConfig,
 
     // Handlers
@@ -1108,6 +1177,6 @@ export const useAppStore = ({ currentUser, currentUserRef, showToast }: AppStore
     handleUpdateStock, handleUpdateRooms, handleUpdateRoom, handleUpdateRoomHistory, handleSaveRoomHistoryRecord, handleResetAdminPassword,
     handleSaveSubscriptionPlan, handleDeleteSubscriptionPlan, handleSaveSubscriber, handleDeleteSubscriber, handleSimulateSubscriptionRenewal,
     handleProduceBatch, handleRegisterWaste,
-    persist, persistGlobal, saveLocalCache, addAuditLog, refresh, serverHealth
+    persist, persistGlobal, saveLocalCache, addAuditLog, refresh, refreshGlobal: fetchGlobal, serverHealth
   };
 };

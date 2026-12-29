@@ -29,12 +29,45 @@ export const useAuth = () => {
     }
   }, [currentUser]);
 
-  const handleLogin = useCallback((u: string, p: string, users: User[]) => {
+  const handleLogin = useCallback(async (
+    u: string,
+    p: string,
+    users: User[],
+    refreshUsers?: () => Promise<User[] | null>
+  ) => {
     setLoginError(null);
-    let found = users.find(user => user.username.toLowerCase() === u.toLowerCase() && (user.password === p || user.password === hashPassword(p)));
-    
-    // Recovery bypass: se for o admin com a senha correta, permite o login mesmo se a lista local/sync estiver vazia
-    if (!found && u.toLowerCase() === 'admin' && hashPassword(p) === '240be518fabd2724ddb6f04eeb1da5967448d7e831c08c8fa822809f74c720a9') {
+    const normalizedUsername = u.trim().toLowerCase();
+    let candidateUsers = users;
+
+    if (candidateUsers.length === 0 && refreshUsers) {
+      const fetched = await refreshUsers();
+      if (fetched && fetched.length > 0) {
+        candidateUsers = fetched;
+      }
+    }
+
+    if (candidateUsers.length === 0) {
+      setLoginError("Não foi possível carregar os usuários do servidor. Verifique sua conexão ou a configuração do Firebase.");
+      return;
+    }
+
+    let found = candidateUsers.find(
+      user =>
+        user.username?.trim().toLowerCase() === normalizedUsername &&
+        (user.password === p || user.password === hashPassword(p))
+    );
+
+    const hasAdminInDb = candidateUsers.some(
+      user => user.username?.trim().toLowerCase() === 'admin'
+    );
+
+    // Recovery bypass: só permite admin123 se NÃO existir nenhum admin cadastrado no banco
+    if (
+      !found &&
+      normalizedUsername === 'admin' &&
+      !hasAdminInDb &&
+      hashPassword(p) === '240be518fabd2724ddb6f04eeb1da5967448d7e831c08c8fa822809f74c720a9'
+    ) {
       found = {
         id: 'admin-recovery',
         username: 'admin',
@@ -48,11 +81,11 @@ export const useAuth = () => {
     if (found) {
       const userToLogin = {
         ...found,
-        permissions: found.username.toLowerCase() === 'admin' ? ALL_PERMISSIONS : (found.permissions || [])
+        permissions: found.username.trim().toLowerCase() === 'admin' ? ALL_PERMISSIONS : (found.permissions || [])
       };
       setCurrentUser(JSON.parse(JSON.stringify(userToLogin)));
     } else {
-      setLoginError("Credenciais inválidas.");
+      setLoginError("Usuário ou senha incorretos. Verifique maiúsculas/minúsculas (Caps Lock).");
     }
   }, []);
 

@@ -1,6 +1,6 @@
 
 import { useEffect, useCallback, useRef, useState } from 'react';
-import { loadFromFirebase, getFirebaseToken, saveToFirebase, saveItemToFirebase } from '../services/firebaseService';
+import { loadFromFirebase, getFirebaseToken, saveToFirebase, saveItemToFirebase, getLastAuthError, normalizeUsersMap } from '../services/firebaseService';
 import { Product, Sale, Tab, User, Shift, ModifierGroup, Unit, Category, StockTransaction, Franchise, AuditLog, ConsignedEvent, RoomHistoryRecord, SubscriptionPlan, Subscriber, SubscriptionLog, BatchProduction, WasteLog } from '../types';
 import { SyncQueue, QueueItem } from '../utils/syncQueue';
 import { idb } from '../utils/idb';
@@ -28,6 +28,8 @@ interface SyncProps {
   setBatchProductions: (data: any) => void;
   setWasteLogs: (data: any) => void;
   setDbStatus: (status: 'idle' | 'loading' | 'success' | 'error' | 'offline') => void;
+  setAuthSyncStatus?: (status: 'loading' | 'ready' | 'error') => void;
+  setAuthSyncError?: (error: string | null) => void;
   activeUnitId: string | null;
   config: { url: string; key: string; email: string; pass: string; allPerms: any[]; isDemo?: boolean; }
 }
@@ -45,7 +47,7 @@ export const useSync = (props: SyncProps) => {
 
   const {
     setProducts, setModifierGroups, setCategoryModifiers, setSales, setOpenTabs,
-    setUsers, setShifts, setUnits, setFranchises, setCategories, setAuditLogs, setStockTransactions, setRooms, setConsignedEvents, setRoomHistory, setDbStatus, activeUnitId, config,
+    setUsers, setShifts, setUnits, setFranchises, setCategories, setAuditLogs, setStockTransactions, setRooms, setConsignedEvents, setRoomHistory, setDbStatus, setAuthSyncStatus, setAuthSyncError, activeUnitId, config,
     setSubscriptionPlans, setSubscribers, setSubscriptionLogs, setBatchProductions, setWasteLogs
   } = props;
 
@@ -339,27 +341,84 @@ export const useSync = (props: SyncProps) => {
     }
   }, [activeUnitId, config, processQueue, smartMerge, getPersistedBlacklist, setProducts, setSales, setShifts, setModifierGroups, setCategories, setCategoryModifiers, setOpenTabs, setUsers, setRooms, setConsignedEvents, setRoomHistory, setDbStatus, setAuditLogs, setStockTransactions, setBatchProductions, setWasteLogs]);
 
-  const fetchGlobal = useCallback(async () => {
-    if (config.isDemo) return;
+  const persistGlobalImmediate = useCallback(async (node: string, data: any, itemId?: string): Promise<{ synced: boolean; error?: string }> => {
+    if (config.isDemo) return { synced: true };
+    const path = node;
     try {
       const token = await getFirebaseToken(config.email, config.pass, config.key);
-      if (token) {
-        processQueue(token);
+      if (!token) {
+        const errMsg = getLastAuthError() || 'Sem conexão com o servidor Firebase.';
+        await SyncQueue.enqueue({ node, data, itemId, unitId: 'GLOBAL', action: 'overwrite' });
         setPendingSyncCount(SyncQueue.getLength());
-        const [uRaw, unitsRaw, franchisesRaw] = await Promise.all([
-          loadFromFirebase(config.url, undefined, token, 'users'),
-          loadFromFirebase(config.url, undefined, token, 'units'),
-          loadFromFirebase(config.url, undefined, token, 'franchises')
-        ]);
-        if (uRaw !== null) setUsers(ensureArray(uRaw));
-        if (unitsRaw !== null) setUnits(ensureArray(unitsRaw));
-        if (franchisesRaw !== null) setFranchises(ensureArray(franchisesRaw));
-        diagnosticLogger.info('useSync', 'Dados globais sincronizados');
+        return { synced: false, error: errMsg };
       }
-    } catch (e) {
-      diagnosticLogger.error('useSync', 'Erro ao sincronizar dados globais', e);
+
+      if (itemId) await saveItemToFirebase(config.url, data, itemId, undefined, token, path);
+      else await saveToFirebase(config.url, data, undefined, token, path);
+
+      return { synced: true };
+    } catch (e: any) {
+      diagnosticLogger.error('useSync', `Erro ao salvar imediatamente em ${node}`, e);
+      await SyncQueue.enqueue({ node, data, itemId, unitId: 'GLOBAL', action: 'overwrite' });
+      setPendingSyncCount(SyncQueue.getLength());
+      return { synced: false, error: e?.message || 'Erro de rede ao gravar no Firebase.' };
     }
-  }, [config, setUsers, setUnits, setFranchises, processQueue]);
+  }, [config]);
+
+  const fetchGlobal = useCallback(async (): Promise<User[] | null> => {
+    if (config.isDemo) {
+      setAuthSyncStatus?.('ready');
+      return null;
+    }
+    setAuthSyncStatus?.('loading');
+    setAuthSyncError?.(null);
+
+    let cachedUsers: User[] | undefined;
+    try {
+      cachedUsers = await idb.get<User[]>('btq_global_users');
+      if (cachedUsers && cachedUsers.length > 0) {
+        setUsers(cachedUsers);
+      }
+    } catch {
+      cachedUsers = undefined;
+    }
+
+    try {
+      const token = await getFirebaseToken(config.email, config.pass, config.key);
+      if (!token) {
+        const errMsg = getLastAuthError() || 'Não foi possível conectar ao servidor Firebase.';
+        setAuthSyncError?.(errMsg);
+        setAuthSyncStatus?.(cachedUsers && cachedUsers.length > 0 ? 'ready' : 'error');
+        return cachedUsers && cachedUsers.length > 0 ? cachedUsers : null;
+      }
+
+      processQueue(token);
+      setPendingSyncCount(SyncQueue.getLength());
+      const [uRaw, unitsRaw, franchisesRaw] = await Promise.all([
+        loadFromFirebase(config.url, undefined, token, 'users'),
+        loadFromFirebase(config.url, undefined, token, 'units'),
+        loadFromFirebase(config.url, undefined, token, 'franchises')
+      ]);
+
+      let normalizedUsers: User[] | null = null;
+      if (uRaw !== null) {
+        normalizedUsers = normalizeUsersMap(uRaw).users;
+        setUsers(normalizedUsers);
+        await idb.set('btq_global_users', normalizedUsers).catch(() => {});
+      }
+      if (unitsRaw !== null) setUnits(ensureArray(unitsRaw));
+      if (franchisesRaw !== null) setFranchises(ensureArray(franchisesRaw));
+      setAuthSyncStatus?.('ready');
+      setAuthSyncError?.(null);
+      diagnosticLogger.info('useSync', 'Dados globais sincronizados');
+      return normalizedUsers || (cachedUsers && cachedUsers.length > 0 ? cachedUsers : null);
+    } catch (e: any) {
+      diagnosticLogger.error('useSync', 'Erro ao sincronizar dados globais', e);
+      setAuthSyncError?.('Erro ao buscar usuários no servidor Firebase.');
+      setAuthSyncStatus?.(cachedUsers && cachedUsers.length > 0 ? 'ready' : 'error');
+      return cachedUsers && cachedUsers.length > 0 ? cachedUsers : null;
+    }
+  }, [config, setUsers, setUnits, setFranchises, setAuthSyncStatus, setAuthSyncError, processQueue]);
 
   useEffect(() => {
     fetchGlobal();
@@ -379,5 +438,5 @@ export const useSync = (props: SyncProps) => {
     if (activeUnitId) fetchData();
   }, [fetchGlobal, fetchData, activeUnitId]);
 
-  return { refresh, registerLocalDeletion, updateLocalTimestamp, pendingSyncCount };
+  return { refresh, fetchGlobal, persistGlobalImmediate, registerLocalDeletion, updateLocalTimestamp, pendingSyncCount };
 };

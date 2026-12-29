@@ -28,8 +28,81 @@ let _cachedToken: string | null = null;
 let _tokenExpiration: number = 0;
 // Singleton Promise para deduplicação de chamadas de login simultâneas
 let _tokenPromise: Promise<string | null> | null = null;
+let _lastAuthError: string | null = null;
 
 const REFRESH_TOKEN_KEY = 'btq_secure_rt';
+
+export const getLastAuthError = (): string | null => _lastAuthError;
+
+export const resetFirebaseAuthCache = () => {
+  _cachedToken = null;
+  _tokenExpiration = 0;
+  _tokenPromise = null;
+  _lastAuthError = null;
+};
+
+export const normalizeUsersMap = (rawData: any): { users: User[]; hasLegacyNumericKeys: boolean } => {
+  if (!rawData) return { users: [], hasLegacyNumericKeys: false };
+
+  let hasLegacyNumericKeys = Array.isArray(rawData);
+  const entries: Array<{ key: string; user: User; isNumericKey: boolean }> = [];
+
+  if (Array.isArray(rawData)) {
+    rawData.forEach((val, idx) => {
+      if (val && typeof val === 'object') {
+        const userObj: User = val.id ? val : { ...val, id: String(idx) };
+        entries.push({ key: String(idx), user: userObj, isNumericKey: true });
+      }
+    });
+  } else if (typeof rawData === 'object') {
+    Object.entries(rawData).forEach(([key, val]: [string, any]) => {
+      if (val && typeof val === 'object') {
+        const isNumericKey = /^\d+$/.test(key);
+        if (isNumericKey) hasLegacyNumericKeys = true;
+        const userObj: User = val.id ? val : { ...val, id: key };
+        entries.push({ key, user: userObj, isNumericKey });
+      }
+    });
+  }
+
+  // Prioriza registros cuja chave NÃO é numérica (ex: "user-1769655200091") sobre chaves numéricas legadas ("0")
+  entries.sort((a, b) => Number(a.isNumericKey) - Number(b.isNumericKey));
+
+  const byId = new Map<string, User>();
+  const seenUsernames = new Set<string>();
+
+  for (const { user } of entries) {
+    const normUsername = user.username ? user.username.trim().toLowerCase() : '';
+    if (user.id && byId.has(user.id)) continue;
+    if (normUsername && seenUsernames.has(normUsername)) continue;
+
+    if (user.id) byId.set(user.id, user);
+    if (normUsername) seenUsernames.add(normUsername);
+  }
+
+  return { users: Array.from(byId.values()), hasLegacyNumericKeys };
+};
+
+export const usersArrayToMap = (users: User[]): Record<string, User> => {
+  const dedupedByUsername = new Map<string, User>();
+  const withoutUsername: User[] = [];
+
+  for (const u of users) {
+    if (!u || !u.id) continue;
+    const normUsername = u.username ? u.username.trim().toLowerCase() : '';
+    if (normUsername) {
+      dedupedByUsername.set(normUsername, { ...u, username: normUsername });
+    } else {
+      withoutUsername.push(u);
+    }
+  }
+
+  const map: Record<string, User> = {};
+  for (const u of [...dedupedByUsername.values(), ...withoutUsername]) {
+    map[u.id] = u;
+  }
+  return map;
+};
 
 const ensureArray = (data: any): any[] => {
   if (!data) return [];
@@ -130,7 +203,10 @@ const refreshAuthToken = async (apiKey: string): Promise<string | null> => {
 };
 
 export const getFirebaseToken = async (email: string, pass: string, apiKey: string): Promise<string | null> => {
-  if (!apiKey) return null;
+  if (!apiKey) {
+    _lastAuthError = 'Chave da API do Firebase (VITE_FIREBASE_API_KEY) não configurada.';
+    return null;
+  }
 
   // 1. Verifica Cache Válido (Buffer de 5min antes de expirar)
   if (_cachedToken && Date.now() < _tokenExpiration - 300000) {
@@ -142,35 +218,65 @@ export const getFirebaseToken = async (email: string, pass: string, apiKey: stri
     return _tokenPromise;
   }
 
+  const storeTokenResult = (idToken: string, refreshToken?: string, expiresIn?: string | number) => {
+    _cachedToken = idToken;
+    if (refreshToken) safeLocalStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+    const expiresInSeconds = parseInt(String(expiresIn || '3600'), 10);
+    _tokenExpiration = Date.now() + (expiresInSeconds * 1000);
+    _lastAuthError = null;
+  };
+
   // 3. Inicia Fluxo de Autenticação
   _tokenPromise = (async () => {
-    // 3a. Tenta Refresh Token primeiro (Mais rápido e seguro)
-    const refreshedToken = await refreshAuthToken(apiKey);
-    if (refreshedToken) return refreshedToken;
-
-    // 3b. Fallback para Credenciais (Email/Senha)
     try {
-      const response = await fetchWithTimeout(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${apiKey}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password: pass, returnSecureToken: true })
-      });
-      
-      const data = await response.json();
-      
-      if (response.ok && data.idToken) {
-        _cachedToken = data.idToken;
-        if (data.refreshToken) safeLocalStorage.setItem(REFRESH_TOKEN_KEY, data.refreshToken);
-        
-        const expiresInSeconds = parseInt(data.expiresIn || '3600', 10);
-        _tokenExpiration = Date.now() + (expiresInSeconds * 1000);
-        return data.idToken;
-      } else {
+      // 3a. Tenta Refresh Token primeiro (Mais rápido e seguro)
+      const refreshedToken = await refreshAuthToken(apiKey);
+      if (refreshedToken) {
+        _lastAuthError = null;
+        return refreshedToken;
+      }
+
+      // 3b. Em desenvolvimento local (ou quando credenciais estão disponíveis no cliente)
+      if (email && pass) {
+        const response = await fetchWithTimeout(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${apiKey}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password: pass, returnSecureToken: true })
+        });
+
+        const data = await response.json();
+
+        if (response.ok && data.idToken) {
+          storeTokenResult(data.idToken, data.refreshToken, data.expiresIn);
+          return data.idToken;
+        }
         console.error("Auth Error:", data.error);
+        _lastAuthError = data?.error?.message || 'Falha na autenticação direta com o Firebase.';
         return null;
       }
-    } catch (e) {
+
+      // 3c. Em produção (sem credenciais expostas no bundle JS), usa endpoint Serverless seguro
+      const proxyRes = await fetchWithTimeout('/api/auth/firebase-token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      });
+
+      const proxyData = await proxyRes.json().catch(() => ({}));
+
+      if (proxyRes.ok && proxyData.idToken) {
+        storeTokenResult(proxyData.idToken, proxyData.refreshToken, proxyData.expiresIn);
+        return proxyData.idToken;
+      }
+
+      if (proxyData?.error === 'FIREBASE_ENV_MISSING') {
+        _lastAuthError = 'Servidor sem credenciais do Firebase configuradas (FIREBASE_EMAIL / FIREBASE_PASSWORD na Vercel).';
+      } else {
+        _lastAuthError = proxyData?.error || `Falha na autenticação com o servidor (HTTP ${proxyRes.status}).`;
+      }
+      return null;
+    } catch (e: any) {
       console.error("Network Auth Error:", e);
+      _lastAuthError = 'Erro de rede ao conectar com o servidor de autenticação.';
       return null;
     } finally {
       _tokenPromise = null;
@@ -184,7 +290,8 @@ export const loadFromFirebase = async (url: string, encryptionKey?: string, toke
   if (!token && url.includes('identitytoolkit')) return null;
   try {
     const targetUrl = getFirebaseUrl(url, token, path, queryParams);
-    const response = await fetchWithTimeout(`${targetUrl}&cb=${Date.now()}`);
+    const separator = targetUrl.includes('?') ? '&' : '?';
+    const response = await fetchWithTimeout(`${targetUrl}${separator}cb=${Date.now()}`);
     
     if (!response.ok) return null;
     let data = await response.json();
@@ -192,8 +299,12 @@ export const loadFromFirebase = async (url: string, encryptionKey?: string, toke
     if (!path && data?.encrypted && encryptionKey) {
         data = decryptData(data.encrypted, encryptionKey);
     }
+
+    if (path === 'users' || path?.endsWith('/users')) {
+        return normalizeUsersMap(data).users;
+    }
     
-    const arrayNodes = ['products', 'sales', 'openTabs', 'users', 'shifts', 'modifierGroups', 'units', 'categories'];
+    const arrayNodes = ['products', 'sales', 'openTabs', 'shifts', 'modifierGroups', 'units', 'categories'];
     if (path && arrayNodes.some(node => path.endsWith(node))) {
         return ensureArray(data);
     }

@@ -2,16 +2,20 @@ import React, { useState, useEffect } from 'react';
 import { ForgotPasswordModal } from './ForgotPasswordModal';
 
 interface LoginProps {
-  onLogin: (username: string, password: string) => void;
+  onLogin: (username: string, password: string) => Promise<void> | void;
   isLoading: boolean;
+  syncError?: string | null;
+  onRetrySync?: () => void;
   error: string | null;
-  onResetAdminPassword: (firebasePass: string) => Promise<boolean>;
+  onResetAdminPassword: (masterKey: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
-const Login: React.FC<LoginProps> = ({ onLogin, isLoading, error, onResetAdminPassword }) => {
+const Login: React.FC<LoginProps> = ({ onLogin, isLoading, syncError, onRetrySync, error, onResetAdminPassword }) => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [capsLockOn, setCapsLockOn] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [isShaking, setIsShaking] = useState(false);
   const [isForgotOpen, setIsForgotOpen] = useState(false);
 
@@ -24,10 +28,21 @@ const Login: React.FC<LoginProps> = ({ onLogin, isLoading, error, onResetAdminPa
     }
   }, [error]);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!username.trim() || !password.trim()) return;
-    onLogin(username, password);
+    if (!username.trim() || !password.trim() || isLoading || isSubmitting) return;
+    setIsSubmitting(true);
+    try {
+      await onLogin(username.trim(), password);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleCapsCheck = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (typeof e.getModifierState === 'function') {
+      setCapsLockOn(e.getModifierState('CapsLock'));
+    }
   };
 
   return (
@@ -66,6 +81,8 @@ const Login: React.FC<LoginProps> = ({ onLogin, isLoading, error, onResetAdminPa
                   type={showPassword ? 'text' : 'password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
+                  onKeyDown={handleCapsCheck}
+                  onKeyUp={handleCapsCheck}
                   autoComplete="current-password"
                   className={`w-full pl-6 pr-14 py-4 rounded-2xl bg-slate-800 text-white font-black border-2 outline-none transition-all ${error ? 'border-red-500/50' : 'border-transparent focus:border-red-500'}`}
                   placeholder=""
@@ -88,7 +105,29 @@ const Login: React.FC<LoginProps> = ({ onLogin, isLoading, error, onResetAdminPa
                   )}
                 </button>
               </div>
+              {capsLockOn && (
+                <p className="text-[10px] font-black text-amber-400 uppercase tracking-widest ml-1">
+                  ⚠️ Caps Lock ativado
+                </p>
+              )}
             </div>
+
+            {syncError && (
+              <div className="bg-amber-900/20 border border-amber-500/30 p-4 rounded-2xl space-y-2">
+                <p className="text-center text-[10px] font-black text-amber-400 uppercase tracking-wider">
+                  {syncError}
+                </p>
+                {onRetrySync && (
+                  <button
+                    type="button"
+                    onClick={onRetrySync}
+                    className="w-full py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-[10px] font-black uppercase tracking-widest transition-colors"
+                  >
+                    Tentar reconectar
+                  </button>
+                )}
+              </div>
+            )}
 
             {error && (
               <div className="bg-red-900/20 border border-red-500/30 p-4 rounded-2xl animate-in slide-in-from-top-1">
@@ -100,14 +139,14 @@ const Login: React.FC<LoginProps> = ({ onLogin, isLoading, error, onResetAdminPa
 
             <button
               type="submit"
-              disabled={isLoading && username.toLowerCase() !== 'admin'}
+              disabled={isLoading || isSubmitting}
               className={`w-full py-5 rounded-2xl font-black shadow-lg transition-all uppercase text-xs tracking-[0.2em] active:scale-95 ${
-                isLoading && username.toLowerCase() !== 'admin'
+                isLoading || isSubmitting
                   ? 'bg-slate-800 text-slate-500 cursor-wait'
                   : 'bg-red-600 hover:bg-red-700 text-white shadow-red-500/30'
               }`}
             >
-              {isLoading && username.toLowerCase() !== 'admin' ? 'Aguarde...' : 'Entrar no Bar'}
+              {isLoading ? 'Conectando ao servidor...' : isSubmitting ? 'Entrando...' : 'Entrar no Bar'}
             </button>
 
             <div className="text-center mt-6">

@@ -7,7 +7,7 @@ import { ConfirmationModal } from '../../shared/ui';
 interface UserManagementProps {
   users: User[];
   units?: Unit[]; // Opcional para manter compatibilidade se units não carregar
-  onUpdateUsers: (users: User[], changedItem?: User) => void;
+  onUpdateUsers: (users: User[], changedItem?: User) => Promise<boolean> | void;
 }
 
 interface PermissionGroup {
@@ -74,6 +74,9 @@ const UserManagement: React.FC<UserManagementProps> = ({ users, units = [], onUp
   const [isAdding, setIsAdding] = useState(false);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [capsLockOn, setCapsLockOn] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
   const [displayName, setDisplayName] = useState('');
   const [selectedPerms, setSelectedPerms] = useState<UserPermission[]>([]);
   const [selectedUnits, setSelectedUnits] = useState<string[]>([]);
@@ -83,6 +86,8 @@ const UserManagement: React.FC<UserManagementProps> = ({ users, units = [], onUp
   const resetForm = () => {
     setUsername('');
     setPassword('');
+    setShowPassword(false);
+    setCapsLockOn(false);
     setDisplayName('');
     setSelectedPerms(['pos', 'dashboard', 'help_view']);
     setSelectedUnits([]);
@@ -91,7 +96,8 @@ const UserManagement: React.FC<UserManagementProps> = ({ users, units = [], onUp
     setError(null);
   };
 
-  const handleSave = () => {
+  const handleSave = async () => {
+    if (isSaving) return;
     setError(null);
     if (!username || !displayName || (!editingUser && !password)) {
         setError("Preencha todos os campos.");
@@ -129,8 +135,13 @@ const UserManagement: React.FC<UserManagementProps> = ({ users, units = [], onUp
 
     // CORREÇÃO ITEM 1: Passa o 'newUser' como segundo argumento para persistência atômica
     const newList = editingUser ? users.map(u => u.id === editingUser.id ? newUser : u) : [...users, newUser];
-    onUpdateUsers(newList, newUser);
-    resetForm();
+    setIsSaving(true);
+    try {
+      await onUpdateUsers(newList, newUser);
+      resetForm();
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const togglePerm = (perm: UserPermission) => {
@@ -192,13 +203,37 @@ const UserManagement: React.FC<UserManagementProps> = ({ users, units = [], onUp
               </div>
               <div className="space-y-1">
                 <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest ml-1">Senha de Acesso</label>
-                <input 
-                  type="password" 
-                  value={password} 
-                  onChange={e => setPassword(e.target.value)} 
-                  className="w-full px-5 py-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border-2 border-transparent focus:border-red-500 outline-none font-black transition-all" 
-                  placeholder={editingUser ? "Deixe em branco para manter" : "••••••••"}
-                />
+                <div className="relative">
+                  <input 
+                    type={showPassword ? 'text' : 'password'} 
+                    value={password} 
+                    onChange={e => setPassword(e.target.value)}
+                    onKeyDown={e => { if (typeof e.getModifierState === 'function') setCapsLockOn(e.getModifierState('CapsLock')); }}
+                    onKeyUp={e => { if (typeof e.getModifierState === 'function') setCapsLockOn(e.getModifierState('CapsLock')); }}
+                    className="w-full pl-5 pr-12 py-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border-2 border-transparent focus:border-red-500 outline-none font-black transition-all" 
+                    placeholder={editingUser ? "Deixe em branco para manter" : "••••••••"}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(prev => !prev)}
+                    className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-white transition-colors"
+                    aria-label={showPassword ? 'Ocultar senha' : 'Exibir senha'}
+                  >
+                    {showPassword ? (
+                      <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l18 18" />
+                      </svg>
+                    ) : (
+                      <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
+                      </svg>
+                    )}
+                  </button>
+                </div>
+                {capsLockOn && (
+                  <p className="text-[9px] font-black text-amber-500 uppercase tracking-widest ml-1">⚠️ Caps Lock ativado</p>
+                )}
               </div>
               <div className="space-y-1">
                 <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest ml-1">Nome no Cupom</label>
@@ -291,10 +326,11 @@ const UserManagement: React.FC<UserManagementProps> = ({ users, units = [], onUp
                 Descartar
               </button>
               <button 
-                onClick={handleSave} 
-                className="flex-1 h-12 flex items-center justify-center bg-red-600 hover:bg-red-700 text-white rounded-2xl font-black uppercase text-xs tracking-wider shadow-lg shadow-red-600/30 active:scale-95 transition-all"
+                onClick={handleSave}
+                disabled={isSaving}
+                className="flex-1 h-12 flex items-center justify-center bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white rounded-2xl font-black uppercase text-xs tracking-wider shadow-lg shadow-red-600/30 active:scale-95 transition-all"
               >
-                Salvar Perfil Operacional
+                {isSaving ? 'Salvando na nuvem...' : 'Salvar Perfil Operacional'}
               </button>
             </div>
           </div>
